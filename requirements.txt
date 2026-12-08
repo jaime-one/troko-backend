@@ -2,3 +2,5 @@ fastapi
 uvicorn[standard]
 google-auth
 google-api-python-client
+httplib2
+google-auth-httplib2

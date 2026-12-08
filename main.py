@@ -15,6 +15,7 @@ Sheet en cada request (la API de Sheets tiene cuotas).
 
 import os
 import time
+import threading
 import logging
 from typing import List
 
@@ -79,16 +80,27 @@ app.add_middleware(
 
 # --- Caché TTL en memoria -------------------------------------------------
 _cache = {"data": None, "ts": 0.0}
+# FastAPI corre los endpoints síncronos en varios hilos y el cliente HTTP de
+# Google (httplib2) no es thread-safe. El candado hace que, si llegan varias
+# visitas a la vez con la caché vencida, se lea la Sheet una sola vez y el
+# resto espere ese resultado.
+_cache_lock = threading.Lock()
+
+
+def _cache_vigente():
+    return _cache["data"] is not None and (time.monotonic() - _cache["ts"]) <= CACHE_TTL
 
 
 def _get_products():
     """Devuelve los productos, usando la caché si aún es válida."""
-    now = time.monotonic()
-    if _cache["data"] is None or (now - _cache["ts"]) > CACHE_TTL:
-        logger.info("Cache miss → leyendo productos desde Google Sheets")
-        _cache["data"] = fetch_products()
-        _cache["ts"] = now
-    return _cache["data"]
+    if _cache_vigente():
+        return _cache["data"]
+    with _cache_lock:
+        if not _cache_vigente():  # otro hilo pudo refrescarla mientras esperábamos
+            logger.info("Cache miss → leyendo productos desde Google Sheets")
+            _cache["data"] = fetch_products()
+            _cache["ts"] = time.monotonic()
+        return _cache["data"]
 
 
 # --- Endpoints ------------------------------------------------------------
