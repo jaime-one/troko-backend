@@ -8,14 +8,28 @@ El mismo código corre en ambos entornos.
 """
 
 import os
+import time
+import logging
+
 import google.auth
+import google_auth_httplib2
+import httplib2
 from googleapiclient.discovery import build
+
+logger = logging.getLogger(__name__)
 
 _SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 
 SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "14yF2rXVaXRG2KKQQNCogHzXck2s3IXPWbx2xeAc9B6Y")
 SHEET_RANGE = os.getenv("GOOGLE_SHEET_RANGE", "A:H")
 GCS_BUCKET = os.getenv("GCS_BUCKET", "troko-content")
+
+# Timeout (s) de cada llamada HTTP a Google. Sin esto, una conexión colgada
+# podía dejar la request esperando 60 s.
+HTTP_TIMEOUT = int(os.getenv("SHEETS_HTTP_TIMEOUT", "10"))
+# Intentos totales al leer la Sheet y pausas entre ellos (s).
+_MAX_INTENTOS = 4
+_PAUSAS = [0.5, 1, 2]
 
 _service = None
 
@@ -25,8 +39,50 @@ def _get_service():
     global _service
     if _service is None:
         creds, _ = google.auth.default(scopes=_SCOPES)
-        _service = build("sheets", "v4", credentials=creds, cache_discovery=False)
+        http = google_auth_httplib2.AuthorizedHttp(
+            creds, http=httplib2.Http(timeout=HTTP_TIMEOUT)
+        )
+        _service = build("sheets", "v4", http=http, cache_discovery=False)
     return _service
+
+
+def _reset_service():
+    """Descarta cliente y credenciales para que el próximo intento parta de cero."""
+    global _service
+    _service = None
+
+
+def _leer_filas():
+    """
+    Lee las filas crudas de la Sheet, reintentando ante fallas transitorias.
+
+    Se observaron en Cloud Run, sobre todo justo al arrancar una instancia nueva:
+      - RefreshError "service account info is missing 'email' field" (el
+        metadata server aún no entrega la credencial).
+      - BrokenPipe / SSLError / timeout por una conexión vieja que se cortó
+        mientras la instancia estaba inactiva.
+    En cada fallo se recrea el cliente (credencial + conexión nuevas).
+    """
+    for intento in range(1, _MAX_INTENTOS + 1):
+        try:
+            resp = (
+                _get_service()
+                .spreadsheets()
+                .values()
+                .get(spreadsheetId=SHEET_ID, range=SHEET_RANGE)
+                .execute(num_retries=2)  # reintenta 429/5xx de la API de Sheets
+            )
+            return resp.get("values", [])
+        except Exception as e:
+            _reset_service()
+            if intento == _MAX_INTENTOS:
+                raise
+            pausa = _PAUSAS[intento - 1]
+            logger.warning(
+                "Lectura de Sheet falló (intento %d/%d): %s: %s → reintento en %.1fs",
+                intento, _MAX_INTENTOS, type(e).__name__, e, pausa,
+            )
+            time.sleep(pausa)
 
 
 def _to_int(value, default=0):
@@ -59,14 +115,7 @@ def _normalize_carpeta(imagen_url):
 
 def fetch_products():
     """Devuelve la lista de productos como dicts tipados, leídos de la Sheet."""
-    service = _get_service()
-    resp = (
-        service.spreadsheets()
-        .values()
-        .get(spreadsheetId=SHEET_ID, range=SHEET_RANGE)
-        .execute()
-    )
-    rows = resp.get("values", [])
+    rows = _leer_filas()
     if not rows:
         return []
 
